@@ -22,7 +22,7 @@ from ..computer import (
 )
 import playwright.sync_api
 from playwright.sync_api import sync_playwright
-from typing import Literal
+from typing import Any, Literal, Optional
 
 # Define a mapping from the user-friendly key names to Playwright's expected key names.
 # Playwright is generally good with case-insensitivity for these, but it's best to be canonical.
@@ -72,6 +72,165 @@ PLAYWRIGHT_KEY_MAP = {
 }
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parses a boolean environment variable."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+_EXTRACT_INTERACTIVE_ELEMENTS_JS = """
+({ maxElements, maxTextLen, redactSensitive }) => {
+    const SELECTOR = [
+        'a[href]',
+        'button',
+        'input',
+        'textarea',
+        'select',
+        '[contenteditable="true"]',
+        '[role="button"]',
+        '[role="link"]',
+        '[role="textbox"]',
+        '[role="checkbox"]',
+        '[role="combobox"]'
+    ].join(',');
+    const SENSITIVE_TYPES = new Set(['password', 'email', 'tel']);
+    const SENSITIVE_NAME_RE = /(pass(word|wd)?|secret|token|ssn|card|cvv|pin)/i;
+
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const clamp1000 = (n) => Math.max(0, Math.min(1000, Math.round(n)));
+
+    const truncate = (s) => {
+        if (!s) return '';
+        const cleaned = String(s).replace(/\\s+/g, ' ').trim();
+        return cleaned.length > maxTextLen ? cleaned.slice(0, maxTextLen) : cleaned;
+    };
+
+    const isVisible = (el, rect) => {
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') {
+            return false;
+        }
+        return (
+            rect.bottom > 0 &&
+            rect.right > 0 &&
+            rect.top < vh &&
+            rect.left < vw
+        );
+    };
+
+    const escapeId = (id) => (
+        (window.CSS && typeof window.CSS.escape === 'function')
+            ? window.CSS.escape(id)
+            : id.replace(/([ #;?%&,.+*~\\':"!^$[\\]()=>|/@])/g, '\\\\$1')
+    );
+
+    const buildSelector = (el) => {
+        const tag = el.tagName.toLowerCase();
+        if (el.id) return '#' + escapeId(el.id);
+        const name = el.getAttribute('name');
+        if (name) return `${tag}[name="${name.replace(/"/g, '\\\\"')}"]`;
+        const aria = el.getAttribute('aria-label');
+        if (aria) return `${tag}[aria-label="${truncate(aria).replace(/"/g, '\\\\"')}"]`;
+        return tag;
+    };
+
+    const isSensitive = (el) => {
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        if (SENSITIVE_TYPES.has(type)) return true;
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        if (ac.includes('cc-') || ac.includes('password')) return true;
+        const hint = [
+            el.getAttribute('name') || '',
+            el.id || '',
+            el.getAttribute('aria-label') || ''
+        ].join(' ');
+        return SENSITIVE_NAME_RE.test(hint);
+    };
+
+    const seen = new Set();
+    const out = [];
+
+    const visitRoot = (root, inShadow) => {
+        if (out.length >= maxElements) return;
+        const nodes = root.querySelectorAll(SELECTOR);
+        for (const el of nodes) {
+            if (out.length >= maxElements) break;
+            if (seen.has(el)) continue;
+            seen.add(el);
+
+            const rect = el.getBoundingClientRect();
+            if (!isVisible(el, rect)) continue;
+
+            const tag = el.tagName.toLowerCase();
+            const role = el.getAttribute('role') || '';
+            const item = {
+                tag,
+                bbox: {
+                    x: Math.round(rect.left),
+                    y: Math.round(rect.top),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                },
+                norm_center: [
+                    clamp1000(((rect.left + rect.width / 2) / vw) * 1000),
+                    clamp1000(((rect.top + rect.height / 2) / vh) * 1000),
+                ],
+                selector: buildSelector(el),
+            };
+            if (inShadow) item.shadow_dom = true;
+            if (role) item.role = role;
+            const ariaLabel = truncate(el.getAttribute('aria-label'));
+            if (ariaLabel) item.aria_label = ariaLabel;
+            const text = truncate(el.innerText || el.textContent);
+            if (text) item.text = text;
+            if (el.id) item.id = el.id;
+
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+                item.disabled = true;
+            }
+            const ariaExpanded = el.getAttribute('aria-expanded');
+            if (ariaExpanded === 'true' || ariaExpanded === 'false') {
+                item.expanded = ariaExpanded === 'true';
+            }
+            const ariaChecked = el.getAttribute('aria-checked');
+            if (ariaChecked === 'true' || ariaChecked === 'false') {
+                item.checked = ariaChecked === 'true';
+            } else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+                item.checked = Boolean(el.checked);
+            }
+
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                if (type) item.type = type;
+                const rawValue = el.value;
+                if (rawValue !== undefined && rawValue !== '') {
+                    item.value = (redactSensitive && isSensitive(el))
+                        ? '[REDACTED]'
+                        : truncate(rawValue);
+                }
+            }
+            out.push(item);
+        }
+
+        if (out.length >= maxElements) return;
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) {
+                visitRoot(el.shadowRoot, true);
+                if (out.length >= maxElements) break;
+            }
+        }
+    };
+
+    visitRoot(document, false);
+    return out;
+}
+"""
+
+
 class PlaywrightComputer(Computer):
     """Connects to a local Playwright instance."""
 
@@ -81,11 +240,25 @@ class PlaywrightComputer(Computer):
         initial_url: str = "https://www.google.com",
         search_engine_url: str = "https://www.google.com",
         highlight_mouse: bool = False,
+        hybrid_mode: Optional[bool] = None,
+        max_elements: int = 100,
+        redact_sensitive: Optional[bool] = None,
     ):
         self._initial_url = initial_url
         self._screen_size = screen_size
         self._search_engine_url = search_engine_url
         self._highlight_mouse = highlight_mouse
+        self._hybrid_mode = (
+            _env_flag("COMPUTER_USE_HYBRID", False)
+            if hybrid_mode is None
+            else hybrid_mode
+        )
+        self._max_elements = max_elements
+        self._redact_sensitive = (
+            _env_flag("COMPUTER_USE_HYBRID_REDACT", True)
+            if redact_sensitive is None
+            else redact_sensitive
+        )
 
     def _handle_new_page(self, new_page: playwright.sync_api.Page):
         """The Computer Use model only supports a single tab at the moment.
@@ -370,13 +543,38 @@ class PlaywrightComputer(Computer):
         self._page.mouse.up()
         return self.current_state()
 
+    def _extract_interactive_elements(self) -> Optional[list[dict[str, Any]]]:
+        """Collects a compact, optionally redacted list of visible interactive DOM elements."""
+        try:
+            elements = self._page.evaluate(
+                _EXTRACT_INTERACTIVE_ELEMENTS_JS,
+                {
+                    "maxElements": self._max_elements,
+                    "maxTextLen": 80,
+                    "redactSensitive": self._redact_sensitive,
+                },
+            )
+            if isinstance(elements, list):
+                return elements[: self._max_elements]
+            return None
+        except Exception as e:
+            logging.warning(
+                "Failed to extract interactive DOM elements for hybrid mode: %s", e
+            )
+            return None
+
     def current_state(self) -> EnvState:
         self._page.wait_for_load_state()
         # Even if Playwright reports the page as loaded, it may not be so.
         # Add a manual sleep to make sure the page has finished rendering.
         time.sleep(0.5)
         screenshot_bytes = self._page.screenshot(type="png", full_page=False)
-        return EnvState(screenshot=screenshot_bytes, url=self._page.url)
+        elements = self._extract_interactive_elements() if self._hybrid_mode else None
+        return EnvState(
+            screenshot=screenshot_bytes,
+            url=self._page.url,
+            elements=elements,
+        )
 
     def screen_size(self) -> tuple[int, int]:
         viewport_size = self._page.viewport_size

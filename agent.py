@@ -496,13 +496,16 @@ class BrowserAgent:
                     function_call, self._use_legacy_computer_use_function_call
                 )
             if isinstance(fc_result, EnvState):
+                response_payload = {
+                    "url": fc_result.url,
+                    **extra_fr_fields,
+                }
+                if fc_result.elements is not None:
+                    response_payload["interactive_elements"] = fc_result.elements
                 function_responses.append(
                     FunctionResponse(
                         name=function_call.name,
-                        response={
-                            "url": fc_result.url,
-                            **extra_fr_fields,
-                        },
+                        response=response_payload,
                         parts=[
                             types.FunctionResponsePart(
                                 inline_data=types.FunctionResponseBlob(

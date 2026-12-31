@@ -13,13 +13,15 @@
 # limitations under the License.
 import abc
 import pydantic
-from typing import Literal
+from typing import Any, Literal, Optional
 
 
 class EnvState(pydantic.BaseModel):
     # The screenshot in PNG format.
     screenshot: bytes
     url: str
+    # Optional compact list of interactive DOM elements (opt-in hybrid mode).
+    elements: Optional[list[dict[str, Any]]] = None
 
 
 class Computer(abc.ABC):
