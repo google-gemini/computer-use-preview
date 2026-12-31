@@ -31,6 +31,7 @@ from rich.table import Table
 from computers import EnvState, Computer
 
 MAX_RECENT_TURN_WITH_SCREENSHOTS = 3
+MAX_MALFORMED_FUNCTION_CALL_RETRIES = 3
 LEGACY_COMPUTER_USE_MODELS = [
     "gemini-2.5-computer-use-preview-10-2025",
     "gemini-3-flash-preview",
@@ -104,6 +105,7 @@ class BrowserAgent:
         self._model_name = model_name
         self._verbose = verbose
         self.final_reasoning = None
+        self._malformed_fc_retries = 0
         self._client = genai.Client(
             api_key=os.environ.get("GEMINI_API_KEY"),
             vertexai=os.environ.get("USE_VERTEXAI", "0").lower() in ["true", "1"],
@@ -382,13 +384,23 @@ class BrowserAgent:
                     )
                     raise
 
+    def get_thoughts(self, candidate: Candidate) -> Optional[str]:
+        """Extracts internal thought summary parts from the candidate."""
+        if not candidate.content or not candidate.content.parts:
+            return None
+        thoughts = []
+        for part in candidate.content.parts:
+            if part.text and getattr(part, "thought", False):
+                thoughts.append(part.text)
+        return " ".join(thoughts) or None
+
     def get_text(self, candidate: Candidate) -> Optional[str]:
-        """Extracts the text from the candidate."""
+        """Extracts non-thought text parts from the candidate."""
         if not candidate.content or not candidate.content.parts:
             return None
         text = []
         for part in candidate.content.parts:
-            if part.text:
+            if part.text and not getattr(part, "thought", False):
                 text.append(part.text)
         return " ".join(text) or None
 
@@ -430,27 +442,48 @@ class BrowserAgent:
             print(response)
             raise ValueError("Empty response")
 
-        # Extract the text and function call from the response.
+        # Extract the reasoning/thoughts and function calls from the response.
         candidate = response.candidates[0]
-        # Append the model turn to conversation history.
-        if candidate.content:
-            self._contents.append(candidate.content)
-
+        thoughts = self.get_thoughts(candidate)
         reasoning = self.get_text(candidate)
         function_calls = self.extract_function_calls(candidate)
 
-        # Retry the request in case of malformed FCs.
+        # Retry malformed function calls without polluting conversation history,
+        # and cap consecutive retries to avoid infinite API loops.
         if (
             not function_calls
             and not reasoning
             and candidate.finish_reason == FinishReason.MALFORMED_FUNCTION_CALL
         ):
+            self._malformed_fc_retries += 1
+            if self._malformed_fc_retries > MAX_MALFORMED_FUNCTION_CALL_RETRIES:
+                termcolor.cprint(
+                    f"Aborting after {MAX_MALFORMED_FUNCTION_CALL_RETRIES} consecutive "
+                    "malformed function call retries.",
+                    color="red",
+                )
+                return "COMPLETE"
             return "CONTINUE"
 
+        self._malformed_fc_retries = 0
+
+        # Append the valid model turn to conversation history.
+        appended_model_turn = False
+        if candidate.content:
+            self._contents.append(candidate.content)
+            appended_model_turn = True
+
         if not function_calls:
-            print(f"Agent Loop Complete: {reasoning}")
-            self.final_reasoning = reasoning
+            display_text = reasoning if reasoning is not None else thoughts
+            print(f"Agent Loop Complete: {display_text}")
+            self.final_reasoning = display_text
             return "COMPLETE"
+
+        display_reasoning = reasoning
+        if thoughts and reasoning:
+            display_reasoning = f"[Thought] {thoughts}\n\n{reasoning}"
+        elif thoughts:
+            display_reasoning = f"[Thought] {thoughts}"
 
         function_call_strs = []
         for function_call in function_calls:
@@ -467,7 +500,7 @@ class BrowserAgent:
             "Gemini Computer Use Reasoning", header_style="magenta", ratio=1
         )
         table.add_column("Function Call(s)", header_style="cyan", ratio=1)
-        table.add_row(reasoning, "\n".join(function_call_strs))
+        table.add_row(display_reasoning, "\n".join(function_call_strs))
         if self._verbose:
             console.print(table)
             print()
@@ -481,6 +514,9 @@ class BrowserAgent:
                 decision = self._get_safety_confirmation(safety)
                 if decision == "TERMINATE":
                     print("Terminating agent loop")
+                    # Remove the unexecuted model function_call turn so history stays valid.
+                    if appended_model_turn and self._contents:
+                        self._contents.pop()
                     return "COMPLETE"
                 # Explicitly mark the safety check as acknowledged.
                 extra_fr_fields["safety_acknowledgement"] = "true"
@@ -559,7 +595,7 @@ class BrowserAgent:
         self, safety: dict[str, Any]
     ) -> Literal["CONTINUE", "TERMINATE"]:
         if safety["decision"] != "require_confirmation":
-            raise ValueError(f"Unknown safety decision: safety['decision']")
+            raise ValueError(f"Unknown safety decision: {safety['decision']}")
         termcolor.cprint(
             "Safety service requires explicit confirmation!",
             color="yellow",
